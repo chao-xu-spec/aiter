@@ -276,6 +276,9 @@ def compile_mega_moe_stage1(
         f"lb{str(float(situ_linear_beta)).replace('.', 'p')}"
     )
     WORK_BATCH = 1
+    # Compact work runs in ready (payload-arrival) order; groups of this many consecutive ready m-tiles sweep n
+    # together, so the CUs that run them at once read the same B tiles from L2 / MALL.
+    READY_GROUP = 8
 
     kernel_name = (
         f"megamoe_stage1_{dispatch_path}_t{sort_block_m}x{tile_n}x{tile_k}"
@@ -287,7 +290,7 @@ def compile_mega_moe_stage1(
         f"_tr{int(use_tile_resource)}wpe{waves_per_eu_hint}_bnt{b_cache_modifier}_ws{WORK_SHARDS}"
         f"_pc{payload_chunk_rows}"
         f"_tss{tile_state_stride}"
-        f"_rc31_wb{WORK_BATCH}_adaptive_bc"
+        f"_rc31_wb{WORK_BATCH}_adaptive_bc_roall_swz{READY_GROUP}_prio"
         f"_ix{int(indexed_payload)}"
         f"{swiglu_suffix}"
         f"{act_suffix}"
@@ -337,10 +340,6 @@ def compile_mega_moe_stage1(
         if const_expr(fixed_slot_dispatch):
             a_launch_ready = _disp_ptr(DispatchSlot.LAUNCH_READY)
             p_launch_ready = _disp_ptr(DispatchSlot.P2P_LAUNCH_READY)
-        a_max_expert_tiles = fx.Int64(0)
-        if const_expr(compact_dispatch):
-            a_max_expert_tiles = _disp_ptr(DispatchSlot.MAX_EXPERT_TILES)
-
         if const_expr(compact_dispatch):
             ticket = fx.block_idx.x
             generation = fx.Int64(0)
@@ -554,6 +553,7 @@ def compile_mega_moe_stage1(
             narrow_final_a=NARROW_FINAL_A,
             swiglu_limit=swiglu_limit,
             act=act, situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
+            mfma_prio=True,
         )
 
         if tid == fx.Int32(0):
@@ -576,10 +576,8 @@ def compile_mega_moe_stage1(
         total_work = num_m_tiles * fx.Int32(N_TILES)
         use_ready_order = fx.Int32(0) == 1
         if const_expr(compact_dispatch):
-            max_expert_tiles = ptr_buf_tensor(a_max_expert_tiles, fx.Int32)[
-                fx.Int32(0)
-            ]
-            use_ready_order = max_expert_tiles * fx.Int32(4) >= num_m_tiles
+            # Always in ready order: the former max_expert_tiles test fell back to static order on skewed mixes.
+            use_ready_order = fx.Int32(0) == 0
 
         def _wait_tile_payload(flat):
             tile_index = flat // fx.Int32(N_TILES)
@@ -679,6 +677,15 @@ def compile_mega_moe_stage1(
                 if use_ready_order:
                     ready_slot = first_work // fx.Int32(N_TILES)
                     first_n_tile = first_work - ready_slot * fx.Int32(N_TILES)
+                    if const_expr(READY_GROUP > 1):
+                        group_work = fx.Int32(READY_GROUP * N_TILES)
+                        group = first_work // group_work
+                        rem = first_work - group * group_work
+                        group_m = fx.Int32(READY_GROUP)
+                        left = num_m_tiles - group * fx.Int32(READY_GROUP)
+                        group_m = (left < group_m).select(left, group_m)
+                        first_n_tile = rem // group_m
+                        ready_slot = group * fx.Int32(READY_GROUP) + (rem - first_n_tile * group_m)
                     if tid == fx.Int32(0):
                         comm_ops.wait_i32_until_equals(
                             a_ready_tile_epoch

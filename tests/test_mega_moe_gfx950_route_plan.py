@@ -539,7 +539,7 @@ _FUSED_CASES = (
     (8192, 8192),
     (16384, 16384),
 )
-_FUSED_DIGEST = "075cbf37f58f054e8ed4661db54fb2b87cc7c29db374881911ec42b134b325cb"
+_FUSED_DIGEST = "fcf6f8213c68f5a2c4a54d9d7a0dbd6b88360413d3a00da807df41a4bbadfbf4"
 
 
 def test_fused_configs_unchanged():
@@ -719,7 +719,7 @@ def _knob_table(config):
 # The EP4 V4.1-Flash fused configs, as ported from 28ee7fcd (its _tune_v41_flash_ep4 on the post-processed
 # small-input configs and on the large-input config at MTPR 8192), with the per-bucket table
 # (_V41_FLASH_EP4_SMALL_KNOBS) at 32, 64 and 128 tokens. On a mismatch the assertion shows the current table.
-_EP4_FUSED_DIGEST = "ba1439794b21d96ea2fe63f5babb3d8a7e5f233431c10b35fecc631fcd9be238"
+_EP4_FUSED_DIGEST = "60efc6825fb0ea4481ef7d3695c3f3006c7c1291a1e1983a8d70b135c4af4701"
 
 
 def test_ep4_fused_configs_unchanged():
@@ -777,7 +777,7 @@ def test_ep4_small_m_buckets_share_one_protocol(mtpr, quant):
 # current table. Pinned with the ring GEMM cores at every small-input bucket and the per-bucket table
 # (_V41_FLASH_EP8_SMALL_KNOBS) from 8 to 256 tokens.
 _V41EP8_FUSED_DIGEST = (
-    "417b6f141936df6499b8bb0aea97c7a22c02c166b02438385184d8f234eff2bc"
+    "38766d0394496057d0cc3ed40e5638c2ccd407a972bff6d0abe796896b9ebb49"
 )
 
 
@@ -1080,7 +1080,7 @@ def test_ep2_route_for_every_max_tokens(mtpr):
 
 # The EP2 V4.1-Flash fused configs (_tune_v41_flash_ep2_small / _large). On a mismatch the assertion shows the
 # current table.
-_EP2_FUSED_DIGEST = "478058339b31fba547ef899f0d60eb80fcfd3c5af0cedca3fece8c77ec886330"
+_EP2_FUSED_DIGEST = "39f68bdb26ab4d8e5ce0bd0bd3559d92389462039707bf04bfc8a584945cbf3a"
 
 
 def test_ep2_fused_configs_unchanged():
@@ -1498,10 +1498,10 @@ _A4W4_DIGEST_LARGE_MTPRS = {
     "v41_flash_ep2": (8192, 16384),
 }
 _A4W4_FUSED_DIGESTS = {
-    "v4_pro_ep8": "d11e44f68a1f01020859bcc457d32d93cd6cb4dffb3b4d51401af6c0ba4bf0d0",
-    "v41_flash_ep8": "ac74bec9222a1f1e2b46c388f84b3dd9993ddd36738affe377489573c5732de6",
-    "v41_flash_ep4": "a441a186fb2737b0ca90af412263ba5c9bd3ba7d845e999f4a2563540137442d",
-    "v41_flash_ep2": "a1ee16d373b2a1a9e70a5762bce19ff928e78e0442f2e2d934161bc73955b001",
+    "v4_pro_ep8": "7ee20121641522a58c5e7aa23aee347dd8585bd8b99932745f931b8a702f6495",
+    "v41_flash_ep8": "f14aa1ada4bfbebdb22abd1873923a097961f11804a22d22fcb3f3fc9ad164e1",
+    "v41_flash_ep4": "d0355ef1b2ccc02c8f1e0a18e45bcc3ec37627e5d86fd08b5f21b63f0b79d2d9",
+    "v41_flash_ep2": "ab492a23d928f17e5915196c9042c8eb47bc6457d732477659ecdfe3cc1fba5c",
 }
 
 
@@ -1552,3 +1552,20 @@ def test_m_tile_without_max_tokens_is_the_staged_route():
         expected = select_mega_moe_config(rows, 8192).stage1.sort_block_m
         assert moe.m_tile(None, rows) == expected, rows
     assert moe.m_tile() == select_mega_moe_config(8192, 8192).stage1.sort_block_m
+
+
+_V41_FLASH_EP8_STAGED = {"model_dim": 5120, "inter_dim": 2304, "experts_per_rank": 48}
+
+
+def test_v41_flash_ep8_staged_dynamic_stage2_from_16384():
+    """The EP8 V4.1-Flash staged tune runs the ticket-claimed Stage2 schedule, and a narrower dispatch cohort,
+    from the 16384 bucket; the smaller buckets keep the static schedule."""
+    for bucket in (4096, 8192, 16384, 32768):
+        config = select_mega_moe_config(bucket, 32768, **_V41_FLASH_EP8_STAGED)
+        dynamic = bucket >= 16384
+        assert config.stage2.dyn_group == (2 if dynamic else 0), bucket
+        assert config.stage2.persist and not config.stage2.aligned_pair, bucket
+        assert (config.stage1.num_dispatch_cu == 48) == dynamic, bucket
+    # Other networks keep the static schedule at every bucket.
+    for bucket in (16384, 32768):
+        assert select_mega_moe_config(bucket, 32768).stage2.dyn_group == 0, bucket

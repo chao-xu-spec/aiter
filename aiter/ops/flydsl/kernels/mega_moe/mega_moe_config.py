@@ -236,6 +236,14 @@ class Stage2Config:
     pair_block_m: int = 32
     pair_block_n: int = 256
     deep_a_pipeline: bool = False
+    # dyn_group > 0 (persistent, no runtime pair skip): the resident blocks claim units from a ticket counter
+    # instead of walking a static m-tile range. A unit is dyn_mb consecutive m-tiles by dyn_group n-blocks, in
+    # n-major order inside chunks of dyn_chunk m-batches, so concurrent blocks read the same W2 n-group.
+    # dyn_blocks is the resident block count. The n-block count must divide by dyn_group.
+    dyn_group: int = 0
+    dyn_mb: int = 16
+    dyn_chunk: int = 256
+    dyn_blocks: int = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -1408,7 +1416,7 @@ def _tune_v41_flash_ep8(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoECo
         return config
     # The plain deep pipeline outperforms the default aligned-pair schedule.
     # The existing 32K skew path benefits from the full persistent M cohort.
-    return _replace_config(
+    config = _replace_config(
         config,
         stage2={
             "b2stage": True,
@@ -1416,8 +1424,19 @@ def _tune_v41_flash_ep8(config: MegaMoEConfig, ctx: _TuningContext) -> MegaMoECo
             "aligned_pair": False,
             "pair_cu": 0,
             "skew_cu": 240 if ctx.bucket == 32768 else config.stage2.skew_cu,
+            # From 16384 tokens the ticket-claimed schedule keeps the CUs busy when the experts' m-tile
+            # counts are skewed.
+            "dyn_group": 2 if ctx.bucket >= 16384 else 0,
+            "dyn_mb": 8,
+            "dyn_chunk": 256,
+            "dyn_blocks": 512,
         },
     )
+    if ctx.bucket >= 16384:
+        # A narrower dispatch cohort leaves CUs for the GEMM tiles (swept 32..128 on skewed DEP8 shapes);
+        # not part of the wire protocol.
+        config = _replace_config(config, stage1={"num_dispatch_cu": 48})
+    return config
 
 
 @dataclass(frozen=True, slots=True)
