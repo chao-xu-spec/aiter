@@ -247,8 +247,14 @@ for file in "${sharded_files[@]}"; do
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes
                     torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash
-                    exec torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
+                    torchrun --standalone --nproc_per_node=8 "$test_file" --suite routes \
                         --network v41_flash --quant a4w4
+                    # Staged route at 16384 rows a rank, 49 experts a rank: the token bucket where the GEMM2
+                    # ticket-claimed schedule starts (8192 is the last static one). Accuracy against the fp32
+                    # reference and CUDA graph replay. The routes suite never calls this bucket.
+                    exec torchrun --standalone --nproc_per_node=8 "$test_file" \
+                        --network v41_flash_eplb49 --max-tok-per-rank 16384 \
+                        --bs-list 8192,16384 --accuracy-max-bs 16384
                 '
                 _ "$file"
             )
