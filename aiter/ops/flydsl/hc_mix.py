@@ -51,10 +51,29 @@ _LDS_BYTES = 160 * 1024
 _MAX_M = 128
 # Threads per CTA of the split-K reduce kernel.
 _REDUCE_THREADS = 256
+# Default (split_k, down_waves, fuse_reduce) by largest M it covers; M beyond
+# the table, or a K the entry does not divide, uses the generic default.
+# Fused: 10 x 8-wave down CTAs per column tile (200 CTAs, 4 K steps per wave)
+# measured ~0.15 us faster than 8 x 8 at M <= 7 and M 9-16 despite the larger
+# P the up prologue re-reads; M = 8 measured the other way round.
+_AUTO = (
+    (7, (10, 8, True)),
+    (8, (8, 8, True)),
+    (16, (10, 8, True)),
+)
+# Default split-K of the unfused (reduce kernel) path; see hc_mix.
+_UNFUSED_SPLIT = 20
 # K steps whose B fragments are loaded before any of their MFMAs issue. A rolled
 # loop kept one 1 KB weight load in flight per wave, so each step paid a full
 # HBM round trip; batching hides that latency at 4 VGPRs per step.
 _PREFETCH = 16
+# 16-byte partial loads the fused prologue keeps in flight per thread.
+_PRO_VECS = 32
+# From this M on, the up epilogue reduce-scatters the four HC branches across
+# each lane quad (3 shuffles, one store per lane) instead of a full butterfly
+# per row (8 shuffles, four stores from every fourth lane). Below it the
+# butterfly measured slightly faster.
+_SCATTER_MIN_M = 3
 
 
 def _lds_tile_bytes(m, r):
@@ -88,7 +107,7 @@ def pack_hc_weights(down, up, hc=4):
 
 def _load(tensor, offset, width, dtype):
     """Buffer load of `width` elements at `offset`; OOB reads return zero."""
-    if width == 8:
+    if width == 8 or (width == 4 and dtype == fx.Float32):
         kind = fx.rocdl.BufferCopy128b()
     elif dtype == fx.Float32:
         kind = fx.rocdl.BufferCopy32b()
@@ -102,7 +121,25 @@ def _load(tensor, offset, width, dtype):
     return fx.Vector(frag.load())
 
 
+class _LdsBf16:
+    """BF16 view of an LDS region at an i32 base, so `_store` can target LDS."""
+
+    def __init__(self, base):
+        self.base = base
+
+
 def _store(tensor, offset, value, dtype):
+    if isinstance(tensor, _LdsBf16):
+        fx.ptr_store(
+            value,
+            lds_typed_ptr(
+                tensor.base,
+                fx.BFloat16.ir_type,
+                align=2,
+                byte_offset=fx.Int32(offset) * fx.Int32(2),
+            ),
+        )
+        return
     view = fx.make_view(fx.get_iter(tensor) + fx.Int32(offset), fx.make_layout(1, 1))
     atom = fx.make_copy_atom(
         fx.rocdl.BufferCopy32b() if dtype == fx.Float32 else fx.rocdl.BufferCopy16b(),
@@ -120,6 +157,38 @@ def _mfma(av, bv, acc):
             [av.ir_value(), bv.ir_value(), acc.ir_value(), 0, 0, 0],
         )
     )
+
+
+def _rcp(v):
+    return fx.Float32(rocdl.rcp(fx.Float32.ir_type, fx.Float32(v).ir_value()))
+
+
+def _exp(v):
+    v = fx.Float32(v) * fx.Float32(1.4426950408889634)
+    return fx.Float32(rocdl.exp2(fx.Float32.ir_type, v.ir_value()))
+
+
+def _silu_store(t, i, acc):
+    """T = silu(sum / HC) rounded to BF16, into global T or the staged LDS tile."""
+    v = acc * fx.Float32(0.25)
+    v = v * _rcp(fx.Float32(1.0) + _exp(-v))
+    _store(t, i, v.to(fx.BFloat16), fx.BFloat16)
+
+
+def _branch_mean_store(out, i, value):
+    """Output element = sum of the HC branches / HC, rounded to BF16."""
+    _store(out, i, (value * fx.Float32(0.25)).to(fx.BFloat16), fx.BFloat16)
+
+
+@functools.cache
+def _red_shared(words):
+    """LDS for the down projection's in-CTA split-K partials (FP32 words)."""
+
+    @fx.struct
+    class RedShared:
+        p: fx.Array[fx.Int32, words, 16]
+
+    return RedShared
 
 
 @functools.cache
@@ -143,11 +212,19 @@ def _hc_down(
     K: fx.Constexpr[int],
     SPLIT: fx.Constexpr[int],
     WAVES: fx.Constexpr[int],
+    NTW: fx.Constexpr[int],
+    GRP: fx.Constexpr[int],
 ):
-    """X[M,K] against packed down[R,K] -> P[SPLIT,M,R] FP32 split-K partials."""
+    """X[M,K] against packed down[R,K] -> P[SPLIT,M,R] FP32 split-K partials.
+
+    Each CTA covers one 16-column tile; its WAVES waves split that CTA's K range
+    further and are summed through LDS, so P keeps only SPLIT partials while the
+    grid still has SPLIT * WAVES waves per column tile.
+    """
     tid = gpu.thread_id("x")
     lane = tid % 64
-    nt = gpu.block_id("x") * WAVES + tid // 64
+    wave = tid // 64
+    nt = gpu.block_id("x")
     sp = gpu.block_id("y")
     a = fx.rocdl.make_buffer_tensor(A, max_size=False)
     w = fx.rocdl.make_buffer_tensor(W, max_size=False)
@@ -157,16 +234,24 @@ def _hc_down(
     # Packed B follows AITER's preshuffle GEMM register layout.
     row_a = lane % 16
     mt = (M + _MFMA_M - 1) // _MFMA_M
-    steps = K // SPLIT // 32
-    k0 = sp * steps
-    accs = [fx.Vector.filled(4, 0.0, fx.Float32)] * mt
-    for g in range_constexpr(0, steps, _PREFETCH):
+    steps = K // (SPLIT * WAVES) // 32
+    k0 = (sp * WAVES + wave) * steps
+    accs_c = [[fx.Vector.filled(4, 0.0, fx.Float32)] * mt for _ in range(NTW)]
+    for g in range_constexpr(0, steps, GRP):
         bvs = []
-        for ki in range_constexpr(g, min(g + _PREFETCH, steps)):
-            bvs.append(
-                _load(w, (nt * (K // 32) + k0 + ki) * 512 + lane * 8, 8, fx.BFloat16)
-            )
-        for j in range_constexpr(len(bvs)):
+        for ki in range_constexpr(g, min(g + GRP, steps)):
+            for c in range_constexpr(NTW):
+                bvs.append(
+                    _load(
+                        w,
+                        ((nt * NTW + c) * (K // 32) + k0 + ki) * 512 + lane * 8,
+                        8,
+                        fx.BFloat16,
+                    )
+                )
+        ng = len(bvs) // NTW
+        avs = []
+        for j in range_constexpr(ng):
             kk = k0 + g + j
             for t in range_constexpr(mt):
                 row = t * _MFMA_M + row_a
@@ -174,13 +259,57 @@ def _hc_down(
                 ao = (row < M).select(
                     fx.Int32(row * K + kk * 32 + lane // 16 * 8), fx.Int32(M * K)
                 )
-                accs[t] = _mfma(_load(a, ao, 8, fx.BFloat16), bvs[j], accs[t])
-    for t in range_constexpr(mt):
-        for i in range_constexpr(4):
-            row = t * _MFMA_M + lane // 16 * 4 + i
-            col = nt * 16 + lane % 16
-            if row < M:
-                _store(out, (sp * M + row) * R + col, accs[t][i], fx.Float32)
+                avs.append(_load(a, ao, 8, fx.BFloat16))
+        # Issue the whole group's A and B loads before any MFMA waits on one;
+        # otherwise the scheduler interleaves them into dependent round trips.
+        rocdl.sched_barrier(0)
+        for j in range_constexpr(ng):
+            for c in range_constexpr(NTW):
+                for t in range_constexpr(mt):
+                    accs_c[c][t] = _mfma(
+                        avs[j * mt + t], bvs[j * NTW + c], accs_c[c][t]
+                    )
+    accs = accs_c[0]
+    if const_expr(WAVES > 1):
+        lds = fx.SharedAllocator().allocate(_red_shared(WAVES * mt * 256)).peek()
+        rbase = fx.Int32(fx.ptrtoint(lds.p.ptr))
+        for t in range_constexpr(mt):
+            fx.ptr_store(
+                accs[t].ir_value(),
+                lds_typed_ptr(
+                    rbase,
+                    fx.Float32.ir_type,
+                    align=16,
+                    byte_offset=(fx.Int32(wave * (mt * 64) + t * 64) + fx.Int32(lane))
+                    * fx.Int32(16),
+                ),
+            )
+        gpu.barrier()
+        for t in range_constexpr(mt):
+            # Fixed wave order keeps the sum deterministic.
+            red = None
+            for w in range_constexpr(WAVES):
+                v = fx.Vector(
+                    lds_vec_load(
+                        rbase,
+                        (fx.Int32(w * (mt * 64) + t * 64) + fx.Int32(lane))
+                        * fx.Int32(16),
+                        fx.Vector.make_type(4, fx.Float32),
+                        fx.Float32,
+                        align=16,
+                    )
+                )
+                red = v if red is None else red + v
+            accs[t] = red
+    for c in range_constexpr(NTW):
+        if const_expr(NTW > 1):
+            accs = accs_c[c]
+        for t in range_constexpr(mt):
+            for i in range_constexpr(4):
+                row = t * _MFMA_M + lane // 16 * 4 + i
+                col = (nt * NTW + c) * 16 + lane % 16
+                if (row < M) & (wave == t % WAVES):
+                    _store(out, (sp * M + row) * R + col, accs[t][i], fx.Float32)
 
 
 @flyc.kernel
@@ -198,10 +327,8 @@ def _hc_reduce_silu(
     acc = fx.Float32(0.0)
     for s in range_constexpr(SPLIT):
         acc = acc + _load(p, fx.Int32(s * M * R) + fx.Int32(i), 1, fx.Float32)[0]
-    v = acc * fx.Float32(0.25)
-    v = v / (fx.Float32(1.0) + math.exp(-v))
     if i < M * R:
-        _store(t, i, v.to(fx.BFloat16), fx.BFloat16)
+        _silu_store(t, i, acc)
 
 
 @flyc.kernel
@@ -233,6 +360,30 @@ def _hc_up_silu(
     out = fx.rocdl.make_buffer_tensor(O, max_size=False)
     mt = (M + _MFMA_M - 1) // _MFMA_M
 
+    if const_expr(FUSED):
+        # The partials gate the prologue, so issue their loads before the
+        # weight prefetch: the in-order load counter then lets the reduction
+        # run while the cold weight loads are still in flight.
+        EV = 4  # FP32 partials per 16-byte load
+        rv = R // EV
+        nvec = M * rv
+        nit = -(-nvec // (64 * WAVES))
+        # Partials per iteration kept in flight at once; caps the VGPRs the
+        # prologue holds so a large split does not spill.
+        grp = max(1, min(SPLIT, _PRO_VECS // nit))
+
+        def pload(j, s):
+            c = fx.Int32(j * 64 * WAVES) + fx.Int32(tid)
+            off = fx.Int32(s * M * R) + c * fx.Int32(EV)
+            if const_expr((j + 1) * 64 * WAVES > nvec):
+                # Slots past the last vector point beyond P: the descriptor
+                # bound returns zero without fetching anything.
+                off = (c < fx.Int32(nvec)).select(off, fx.Int32(SPLIT * M * R))
+            v = _load(a, off, 4, fx.Float32)
+            return [fx.Float32(v[e]) for e in range_constexpr(4)]
+
+        loads = [[pload(j, s) for s in range_constexpr(grp)] for j in range_constexpr(nit)]
+
     # Neither the weights nor the gate's X operand depend on T, so put their
     # loads in flight before T is built or read.
     bvs = []
@@ -250,6 +401,10 @@ def _hc_up_silu(
                 ].to(fx.Float32)
             )
 
+    # Keep every load above in flight together: left alone, the scheduler sinks
+    # each partial load next to its add, one dependent round trip apiece.
+    rocdl.sched_barrier(0)
+
     stage = FUSED or STAGE
     if const_expr(stage):
         rows = mt * _MFMA_M
@@ -265,38 +420,47 @@ def _hc_up_silu(
         # Rows >= M are zeroed instead of left as whatever LDS held: MFMA keeps
         # A rows independent so they only reach output rows the epilogue drops,
         # but zero keeps the tile's arithmetic defined.
-        for row in range_constexpr(_MFMA_M):
-            for c0 in range_constexpr(0, R, threads):
-                # Cast tid explicitly: Int32 + raw index promotes to fx.Index,
-                # which FlyDSL 0.3.4.1 passes unconverted into int-tuple
-                # inference and segfaults on (fixed upstream by ROCm/FlyDSL#1294).
+        # Rows < M: 16-byte FP32 loads of every partial, all issued before the
+        # sums, then SiLU into the staged tile. Partials are added in split order.
+        tl = _LdsBf16(base)
+        accs_p = [None] * nit
+        for g0 in range_constexpr(0, SPLIT, grp):
+            if const_expr(g0 > 0):
+                loads = [
+                    [pload(j, s) for s in range_constexpr(g0, min(g0 + grp, SPLIT))]
+                    for j in range_constexpr(nit)
+                ]
+                rocdl.sched_barrier(0)
+            for j in range_constexpr(nit):
+                for v in loads[j]:
+                    accs_p[j] = v if accs_p[j] is None else [accs_p[j][e] + v[e] for e in range_constexpr(EV)]
+        for j in range_constexpr(nit):
+            c = fx.Int32(j * threads) + fx.Int32(tid)
+            accv = accs_p[j]
+            dst = (c // fx.Int32(rv)) * fx.Int32(rpad) + (c % fx.Int32(rv)) * fx.Int32(EV)
+            if c < fx.Int32(nvec):
+                for e in range_constexpr(EV):
+                    _silu_store(tl, dst + fx.Int32(e), accv[e])
+        # Rows >= M are zeroed instead of left as whatever LDS held: MFMA keeps
+        # A rows independent so they only reach output rows the epilogue drops,
+        # but zero keeps the tile's arithmetic defined.
+        zchunks = (rows - M) * (R // 8)
+        if const_expr(zchunks > 0):
+            zero = fx.Vector.filled(8, 0.0, fx.BFloat16)
+            for c0 in range_constexpr(0, zchunks, threads):
                 c = fx.Int32(c0) + fx.Int32(tid)
-                if const_expr(row < M):
-                    acc = fx.Float32(0.0)
-                    for s in range_constexpr(SPLIT):
-                        acc = (
-                            acc
-                            + _load(
-                                a, fx.Int32(s * M * R + row * R) + c, 1, fx.Float32
-                            )[0]
-                        )
-                    v = acc * fx.Float32(0.25)
-                    v = v / (fx.Float32(1.0) + math.exp(-v))
-                else:
-                    v = fx.Float32(0.0)
-                # R need not be a multiple of `threads`. Overflow lanes read the
-                # next row (or descriptor zero) and fold into the row pad, which
-                # is never read back: the A operand only touches columns < R.
-                slot = (c < fx.Int32(R)).select(c, fx.Int32(R))
-                fx.ptr_store(
-                    v.to(fx.BFloat16),
-                    lds_typed_ptr(
-                        base,
-                        fx.BFloat16.ir_type,
-                        align=2,
-                        byte_offset=(fx.Int32(row * rpad) + slot) * fx.Int32(2),
-                    ),
+                zr = c // fx.Int32(R // 8)
+                ptr = lds_typed_ptr(
+                    base,
+                    fx.BFloat16.ir_type,
+                    align=16,
+                    byte_offset=(zr + fx.Int32(M)) * fx.Int32(rpad * 2)
+                    + (c % fx.Int32(R // 8)) * fx.Int32(16),
                 )
+                if const_expr(c0 + threads <= zchunks):
+                    fx.ptr_store(zero.ir_value(), ptr)
+                elif c < zchunks:
+                    fx.ptr_store(zero.ir_value(), ptr)
     elif const_expr(STAGE):
         # Copy T into LDS in 16-byte chunks, all loads first. Chunk c holds
         # T.flat[8c:8c+8], i.e. row c // (R/8); the row pad shifts its LDS
@@ -355,24 +519,47 @@ def _hc_up_silu(
                     )
                     av = _load(a, ao, 8, fx.BFloat16)
                 accs[t] = _mfma(av, bvs[j], accs[t])
-    for t in range_constexpr(mt):
-        for i in range_constexpr(4):
-            row = t * _MFMA_M + lane // 16 * 4 + i
-            value = xvs[t * 4 + i] / (fx.Float32(1.0) + math.exp(-accs[t][i]))
-            # Four adjacent lanes hold the four branches of one hidden unit.
-            # Keep the whole wave active until both shuffles have completed.
-            for shift in range_constexpr(2):
-                peer = gpu.shuffle(
-                    value, fx.Int32(1 << shift), fx.Int32(64), mode="xor"
-                )
-                value = value + fx.Float32(peer)
-            if (row < M) & (lane % 4 == 0):
-                _store(
-                    out,
-                    row * (N // 4) + col // 4,
-                    (value * fx.Float32(0.25)).to(fx.BFloat16),
-                    fx.BFloat16,
-                )
+    if const_expr(M < _SCATTER_MIN_M):
+        for t in range_constexpr(mt):
+            for i in range_constexpr(4):
+                row = t * _MFMA_M + lane // 16 * 4 + i
+                value = xvs[t * 4 + i] * _rcp(fx.Float32(1.0) + _exp(-accs[t][i]))
+                # Four adjacent lanes hold the four branches of one hidden unit.
+                # Keep the whole wave active until both shuffles have completed.
+                for shift in range_constexpr(2):
+                    peer = gpu.shuffle(
+                        value, fx.Int32(1 << shift), fx.Int32(64), mode="xor"
+                    )
+                    value = value + fx.Float32(peer)
+                if (row < M) & (lane % 4 == 0):
+                    _branch_mean_store(out, row * (N // 4) + col // 4, value)
+
+    else:
+        q = lane % 4
+        b0 = (q % 2) == 1
+        b1 = (q // 2) == 1
+        for t in range_constexpr(mt):
+            vs = [
+                xvs[t * 4 + i] * _rcp(fx.Float32(1.0) + _exp(-accs[t][i]))
+                for i in range_constexpr(4)
+            ]
+            # Four adjacent lanes hold the four branches of one hidden unit, and
+            # each lane holds four rows. Reduce-scatter across the quad so lane q
+            # ends with row q's branch sum, adding the same pairs in the same order
+            # as a full butterfly: (v(l) + v(l^1)) + (v(l^2) + v(l^3)).
+            # Keep the whole wave active until the shuffles have completed.
+            keep_a = fx.Float32(b0.select(vs[1], vs[0]))
+            send_a = fx.Float32(b0.select(vs[0], vs[1]))
+            keep_b = fx.Float32(b0.select(vs[3], vs[2]))
+            send_b = fx.Float32(b0.select(vs[2], vs[3]))
+            sa = keep_a + fx.Float32(gpu.shuffle(send_a, fx.Int32(1), fx.Int32(64), mode="xor"))
+            sb = keep_b + fx.Float32(gpu.shuffle(send_b, fx.Int32(1), fx.Int32(64), mode="xor"))
+            keep = fx.Float32(b1.select(sb, sa))
+            send = fx.Float32(b1.select(sa, sb))
+            value = keep + fx.Float32(gpu.shuffle(send, fx.Int32(2), fx.Int32(64), mode="xor"))
+            row = t * _MFMA_M + lane // 16 * 4 + q
+            if row < M:
+                _branch_mean_store(out, row * (N // 4) + col // 4, value)
 
 
 @flyc.jit
@@ -388,12 +575,15 @@ def _launch(
     R: fx.Constexpr[int],
     S: fx.Constexpr[int],
     W: fx.Constexpr[int],
+    DW: fx.Constexpr[int],
     FUSED: fx.Constexpr[bool],
     STAGE: fx.Constexpr[bool],
+    NTW: fx.Constexpr[int],
+    GRP: fx.Constexpr[int],
     stream: fx.Stream,
 ):
-    _hc_down(X, D, P, M, R, K, S, 1).launch(
-        grid=(R // 16, S), block=(64,), stream=stream
+    _hc_down(X, D, P, M, R, K, S, DW, NTW, GRP).launch(
+        grid=(R // (16 * NTW), S), block=(64 * DW,), stream=stream
     )
     if const_expr(FUSED):
         _hc_up_silu(P, U, X, O, M, K, R, S, W, True, True).launch(
@@ -410,7 +600,18 @@ def _launch(
         )
 
 
-def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=False):
+def hc_mix(
+    x,
+    down_packed,
+    up_packed,
+    *,
+    split_k=None,
+    up_waves=4,
+    fuse_reduce=None,
+    down_waves=None,
+    down_tiles=None,
+    down_group=None,
+):
     """Return [M,K/4], for BF16 gfx950 inference with 1 <= M <= 128.
 
     Scratch belongs to each call, including captured graphs. No zeroing or
@@ -425,6 +626,33 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
         raise ValueError("Expected a matrix input and 5D packed weights")
     m, k = x.shape
     r = down_packed.shape[0] * 16
+    if split_k is None and fuse_reduce is None and down_waves is None:
+        # (split_k, down_waves, fuse_reduce) per M, measured for K=10240, R=320
+        # as a single cold-cache graph replay. M <= 16 is dispatch bound: down
+        # CTAs of 8 waves reduce K in LDS so P has only 8 partials, cheap
+        # enough for every up CTA to fold them into its prologue (two
+        # dispatches). Larger M keeps the reduce kernel and the 32-way split.
+        for bound, cfg in _AUTO:
+            if m <= bound:
+                if cfg[0] is not None and k % (32 * cfg[0] * cfg[1]) == 0 and (
+                    not cfg[2] or _lds_tile_bytes(m, r) <= _LDS_BYTES
+                ):
+                    split_k, down_waves, fuse_reduce = cfg
+                break
+        else:
+            # Unfused (M > 16): 20-way split with two column tiles per wave
+            # (grid 10 x 20) measured 0.3-0.8 us faster than 32 x 4 tiles at
+            # every M 18-128. Past 48 rows, 8-step load groups keep the
+            # (tiles + row tiles) x 4 VGPRs per step from spilling.
+            if k % (32 * _UNFUSED_SPLIT) == 0 and (r // 16) % 2 == 0 and (
+                down_tiles is None and down_group is None
+            ):
+                split_k, down_tiles = _UNFUSED_SPLIT, 2
+                if m > 48:
+                    down_group = 8
+    fuse_reduce = bool(fuse_reduce)
+    if down_waves is None:
+        down_waves = 1
     if split_k is None:
         # The fused prologue re-reads every partial in each up CTA, so it wants
         # a small split; the reduce kernel reads them once, which lets the down
@@ -432,7 +660,7 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
         # short to amortize their launch and P outgrows what the reduce hides.
         choices = (8, 4) if fuse_reduce else (32, 16, 8, 4)
         split_k = next((s for s in choices if k % (32 * s) == 0), 1)
-    if up_waves not in (1, 2, 4, 8) or k % (16 * up_waves):
+    if up_waves not in (1, 2, 4, 5, 8, 10) or k % (16 * up_waves):
         raise ValueError("up_waves must divide the output into full MFMA tiles")
     if not isinstance(split_k, int) or split_k < 1:
         raise ValueError("split_k must be a positive integer")
@@ -450,16 +678,18 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
         or not 1 <= m <= _MAX_M
         or r <= 0
         or k <= 0
-        or k % (32 * split_k)
+        or k % (32 * split_k * down_waves)
         or r % 32
         or k % 64
     ):
         raise ValueError("Unsupported HC mix input shape/dtype/layout")
-    if fuse_reduce and m > _MFMA_M:
-        raise ValueError("fuse_reduce stages a single 16-row tile; needs M <= 16")
+    if down_waves not in (1, 2, 4, 8, 16):
+        raise ValueError("down_waves must be 1, 2, 4, 8 or 16")
     # The staged T tile is the up kernel's only LDS consumer. Unfused, a tile
     # that does not fit is read from global memory instead.
     stage = _lds_tile_bytes(m, r) <= _LDS_BYTES
+    if fuse_reduce and m > 16:
+        raise ValueError("fuse_reduce supports at most 16 rows")
     if fuse_reduce and not stage:
         raise ValueError("R too large to stage the HC mix operand in LDS")
     for w in (down_packed, up_packed):
@@ -478,6 +708,19 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
         8,
     ):
         raise ValueError("Invalid packed HC weight shape")
+    if down_tiles is None and not fuse_reduce and down_waves == 1 and m > 12:
+        # From 13 rows on, the down pass's A reads (M rows per K slice, once
+        # per 16-column tile) outweigh its weights; four column tiles per wave
+        # share each A fragment. Past 32 rows, smaller load groups keep the
+        # (tiles + row tiles) x 4 VGPRs per step from spilling.
+        if (r // 16) % 4 == 0:
+            down_tiles = 4
+            if down_group is None and m > 32:
+                down_group = 5
+    ntw = down_tiles or 1
+    if down_waves > 1 and ntw > 1 or (r // 16) % ntw:
+        raise ValueError("down_tiles needs down_waves == 1 and must divide R/16")
+    grp = down_group or _PREFETCH
     p = torch.empty((split_k, m, r), device=x.device, dtype=torch.float32)
     # The fused path never touches T; P only fills the argument slot.
     t = p if fuse_reduce else torch.empty((m, r), device=x.device, dtype=x.dtype)
@@ -495,9 +738,23 @@ def hc_mix(x, down_packed, up_packed, *, split_k=None, up_waves=4, fuse_reduce=F
         r,
         split_k,
         up_waves,
+        down_waves,
         bool(fuse_reduce),
         stage,
+        ntw,
+        grp,
         torch.cuda.current_stream(x.device),
-        specialization_key=(m, k, r, split_k, up_waves, bool(fuse_reduce), stage),
+        specialization_key=(
+            m,
+            k,
+            r,
+            split_k,
+            up_waves,
+            down_waves,
+            bool(fuse_reduce),
+            stage,
+            ntw,
+            grp,
+        ),
     )
     return out
